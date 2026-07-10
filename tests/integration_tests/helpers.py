@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import time
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ from lightning_sdk.sandbox import Sandbox, SandboxConfig
 from langchain_lightning import LightningSandbox, resume_if_needed
 
 if TYPE_CHECKING:
+    from deepagents.backends.protocol import ExecuteResponse
     from lightning_sdk.sandbox import SandboxInstance
 
 # Control-plane sandbox lifetime (ms). Keep comfortably above the suite budget.
@@ -98,38 +100,117 @@ def wait_until_status(
     raise TimeoutError(msg)
 
 
+def _fresh_backend(sandbox_id: str, workdir: str) -> LightningSandbox:
+    """Re-fetch + resume and wrap a backend (never reuse a stale handle)."""
+    resumed = resume_if_needed(sandbox_client().get(sandbox_id))
+    return LightningSandbox(sandbox=resumed, workdir=workdir)
+
+
+def _command_ok(result: ExecuteResponse, contains: str | None) -> bool:
+    if result.exit_code != 0:
+        return False
+    if contains is None:
+        return True
+    return contains in (result.output or "")
+
+
+def wait_until_command(  # noqa: PLR0913  # explicit wait knobs for flaky resume
+    sandbox_id: str,
+    command: str,
+    *,
+    workdir: str = "/",
+    contains: str | None = None,
+    timeout_s: float = 300,
+    poll_s: float = 3,
+) -> tuple[LightningSandbox, ExecuteResponse]:
+    """Resume/re-fetch until ``command`` succeeds twice on the same backend.
+
+    Post-resume the agent is often unreachable for a few seconds. We re-fetch
+    each attempt, then require two successful executes on that same handle so
+    the returned backend is usable by the next assertion.
+    """
+    deadline = time.monotonic() + timeout_s
+    last_err = ""
+    quoted_wd = shlex.quote(workdir)
+
+    while time.monotonic() < deadline:
+        try:
+            root = _fresh_backend(sandbox_id, "/")
+            if workdir not in {"", "/"}:
+                mkdir_cmd = f"mkdir -p -- {quoted_wd} && test -d {quoted_wd}"
+                mkdir = root.execute(mkdir_cmd, timeout=60)
+                if not _command_ok(mkdir, None):
+                    last_err = f"mkdir exit={mkdir.exit_code} out={mkdir.output!r}"
+                    time.sleep(poll_s)
+                    continue
+
+            backend = _fresh_backend(sandbox_id, workdir or "/")
+            first = backend.execute(command, timeout=60)
+            if not _command_ok(first, contains):
+                last_err = f"first exit={first.exit_code} out={first.output!r}"
+                time.sleep(poll_s)
+                continue
+
+            # Same handle must stay healthy for a follow-up call.
+            second = backend.execute(command, timeout=60)
+            if _command_ok(second, contains):
+                return backend, second
+            last_err = f"second exit={second.exit_code} out={second.output!r}"
+        except Exception as exc:  # noqa: BLE001  # platform may 5xx while warming
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(poll_s)
+
+    msg = (
+        f"sandbox {sandbox_id} command not ready within {timeout_s}s "
+        f"(cmd={command!r}): {last_err}"
+    )
+    raise TimeoutError(msg)
+
+
 def wait_until_reachable(
     sandbox_id: str,
     *,
     workdir: str = "/",
+    timeout_s: float = 300,
+    poll_s: float = 3,
+) -> LightningSandbox:
+    """Resume if needed and poll until shell works under ``workdir``."""
+    backend, _ = wait_until_command(
+        sandbox_id,
+        "echo resume-ready && pwd",
+        workdir=workdir,
+        contains="resume-ready",
+        timeout_s=timeout_s,
+        poll_s=poll_s,
+    )
+    return backend
+
+
+def wait_for_snapshot_ready(
+    client: Sandbox,
+    snapshot_id: str,
+    *,
     timeout_s: float = 180,
     poll_s: float = 2,
-) -> LightningSandbox:
-    """Resume if needed and poll until shell works (optionally under ``workdir``)."""
-    client = sandbox_client()
+) -> None:
+    """Poll until an auto-snapshot from stop() is ready (no-op if id empty)."""
+    if not snapshot_id:
+        return
     deadline = time.monotonic() + timeout_s
-    last_err = ""
+    last = ""
     while time.monotonic() < deadline:
         try:
-            resumed = resume_if_needed(client.get(sandbox_id))
-            # Always probe with cwd=/ first so a missing workdir cannot fail the probe.
-            root = LightningSandbox(sandbox=resumed, workdir="/")
-            if workdir not in {"", "/"}:
-                mkdir = root.execute(
-                    f"mkdir -p -- {workdir} && test -d {workdir}",
-                    timeout=30,
-                )
-                if mkdir.exit_code != 0:
-                    last_err = f"mkdir exit={mkdir.exit_code} out={mkdir.output!r}"
-                    time.sleep(poll_s)
-                    continue
-            backend = LightningSandbox(sandbox=resumed, workdir=workdir or "/")
-            probe = backend.execute("echo resume-ready && pwd", timeout=30)
-            if probe.exit_code == 0 and "resume-ready" in probe.output:
-                return backend
-            last_err = f"exit={probe.exit_code} out={probe.output!r}"
-        except Exception as exc:  # noqa: BLE001  # platform may 5xx while warming
-            last_err = f"{type(exc).__name__}: {exc}"
+            snap = client.get_snapshot(snapshot_id)
+            last = snap.status or ""
+            if last == "ready":
+                return
+            if last == "failed":
+                break
+        except Exception as exc:  # noqa: BLE001
+            last = f"{type(exc).__name__}: {exc}"
         time.sleep(poll_s)
-    msg = f"sandbox {sandbox_id} not reachable after resume: {last_err}"
+    if last == "failed":
+        msg = f"snapshot {snapshot_id} failed"
+        raise RuntimeError(msg)
+    msg = f"snapshot {snapshot_id} not ready within {timeout_s}s (last={last!r})"
     raise TimeoutError(msg)
