@@ -12,7 +12,7 @@ from deepagents_code.integrations.sandbox_provider import (
     SandboxProvider,
     SandboxProviderMetadata,
 )
-from lightning_sdk.sandbox import Sandbox, SandboxConfig
+from lightning_sdk.sandbox import Sandbox, SandboxConfig, SandboxInstance
 
 from langchain_lightning.sandbox import (
     DEFAULT_TIMEOUT,
@@ -226,7 +226,7 @@ class LightningProvider(SandboxProvider):
         image: str | None,
         persistent: bool | str | None,
         network_policy: str | None,
-    ) -> object:
+    ) -> SandboxInstance:
         sandbox_timeout = self._resolve_sandbox_timeout(timeout)
         resolved_instance_type = instance_type or _resolve_optional_env_var(
             self._resolve_env_var, "LIGHTNING_SANDBOX_INSTANCE_TYPE"
