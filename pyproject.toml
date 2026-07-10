@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "langchain-lightning"
 description = "Lightning AI sandbox integration for Deep Agents"
-license = "MIT
+license = "MIT"
 readme = "README.md"
 
 classifiers = [
