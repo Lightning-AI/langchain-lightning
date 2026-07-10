@@ -109,23 +109,24 @@ def ensure_workdir(sandbox: SandboxInstance, workdir: str) -> None:
     if not workdir.startswith("/"):
         msg = f"workdir must be an absolute path, got {workdir!r}"
         raise ValueError(msg)
-    try:
-        sandbox.mkdir(workdir)
-    except Exception:  # noqa: BLE001  # API may raise on exists / not supported
-        logger.debug(
-            "Lightning mkdir API failed for %s; falling back to shell",
-            workdir,
-            exc_info=True,
-        )
+    # Prefer shell ``mkdir -p`` so the directory is real on the sandbox rootfs
+    # (required for ``cwd=`` on ``run_command``). The files API mkdir can
+    # succeed without creating a chdir-able path on some runtimes.
+    quoted = shlex.quote(workdir)
+    mkdir_script = f"mkdir -p -- {quoted} && test -d {quoted}"
+    result = sandbox.run_command(RunCommandOpts(cmd="bash", args=["-c", mkdir_script]))
+    if result.exit_code not in (0, None):
+        # Last resort: files API, then re-check via shell.
+        try:
+            sandbox.mkdir(workdir)
+        except Exception:  # noqa: BLE001  # API may raise on exists / not supported
+            logger.debug("Lightning mkdir API failed for %s", workdir, exc_info=True)
         result = sandbox.run_command(
-            RunCommandOpts(
-                cmd="bash",
-                args=["-c", f"mkdir -p -- {shlex.quote(workdir)}"],
-            )
+            RunCommandOpts(cmd="bash", args=["-c", mkdir_script])
         )
         if result.exit_code not in (0, None):
             msg = f"Failed to create workdir {workdir}: {result.output}"
-            raise RuntimeError(msg) from None
+            raise RuntimeError(msg)
 
 
 def resume_if_needed(sandbox: SandboxInstance) -> SandboxInstance:
@@ -237,15 +238,23 @@ class LightningSandbox(BaseSandbox):
         if effective_timeout < 0:
             msg = f"timeout must be non-negative, got {effective_timeout}"
             raise ValueError(msg)
-        wait_timeout = None if effective_timeout == 0 else float(effective_timeout)
+        # Enforce per-command timeouts with GNU ``timeout`` when possible so we
+        # can use the synchronous run_command path (more reliable than detach +
+        # poll on some runtimes). ``timeout=0`` means wait indefinitely.
+        if effective_timeout and effective_timeout > 0:
+            wrapped = (
+                f"timeout --signal=KILL {int(effective_timeout)}s "
+                f"bash -c {shlex.quote(command)}"
+            )
+        else:
+            wrapped = command
 
         try:
             cmd = self._sandbox.run_command(
                 RunCommandOpts(
                     cmd="bash",
-                    args=["-c", command],
+                    args=["-c", wrapped],
                     cwd=self._workdir,
-                    detached=True,
                 )
             )
         except Exception as exc:  # noqa: BLE001  # SDK error taxonomy varies; keep the agent alive
@@ -255,33 +264,19 @@ class LightningSandbox(BaseSandbox):
                 truncated=False,
             )
 
-        try:
-            cmd.wait(timeout=wait_timeout)
-        except TimeoutError:
-            try:
-                cmd.kill()
-            except Exception:  # noqa: BLE001  # best-effort cleanup; surface to logs
-                logger.warning(
-                    "Failed to kill timed-out command in Lightning sandbox %s; "
-                    "it may still be running and incurring cost.",
-                    self.id,
-                    exc_info=True,
-                )
+        exit_code = cmd.exit_code if cmd.exit_code is not None else 0
+        output = cmd.output or ""
+        # GNU timeout: 124 on kill; 137 when using --signal=KILL.
+        timed_out = {124, 137}
+        if effective_timeout and effective_timeout > 0 and exit_code in timed_out:
             return ExecuteResponse(
-                output=f"Command timed out after {effective_timeout} seconds",
+                output=output or f"Command timed out after {effective_timeout} seconds",
                 exit_code=TIMEOUT_EXIT_CODE,
                 truncated=False,
             )
-        except Exception as exc:  # noqa: BLE001  # SDK error taxonomy varies; keep the agent alive
-            return ExecuteResponse(
-                output=f"Error executing command ({type(exc).__name__}): {exc}",
-                exit_code=1,
-                truncated=False,
-            )
-
         return ExecuteResponse(
-            output=cmd.output or "",
-            exit_code=cmd.exit_code if cmd.exit_code is not None else 0,
+            output=output,
+            exit_code=exit_code,
             truncated=False,
         )
 
