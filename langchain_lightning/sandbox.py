@@ -21,6 +21,7 @@ import base64
 import binascii
 import logging
 import shlex
+import time
 import uuid
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -94,9 +95,9 @@ def _classify_fs_error(output: str) -> FileOperationError | str:
 def ensure_workdir(sandbox: SandboxInstance, workdir: str) -> None:
     """Create ``workdir`` inside the sandbox if it does not already exist.
 
-    Prefer the Lightning files API ``mkdir``; fall back to ``mkdir -p`` via the
-    shell when the API is unavailable or the path already exists as a file of
-    another type.
+    Prefer shell ``mkdir -p`` so the directory is real on the sandbox rootfs
+    (required for ``cwd=`` on ``run_command``). Retries on transient API /
+    agent-unreachable errors that can occur right after resume.
 
     Args:
         sandbox: Live Lightning sandbox instance.
@@ -109,24 +110,35 @@ def ensure_workdir(sandbox: SandboxInstance, workdir: str) -> None:
     if not workdir.startswith("/"):
         msg = f"workdir must be an absolute path, got {workdir!r}"
         raise ValueError(msg)
-    # Prefer shell ``mkdir -p`` so the directory is real on the sandbox rootfs
-    # (required for ``cwd=`` on ``run_command``). The files API mkdir can
-    # succeed without creating a chdir-able path on some runtimes.
+
     quoted = shlex.quote(workdir)
     mkdir_script = f"mkdir -p -- {quoted} && test -d {quoted}"
-    result = sandbox.run_command(RunCommandOpts(cmd="bash", args=["-c", mkdir_script]))
-    if result.exit_code not in (0, None):
-        # Last resort: files API, then re-check via shell.
+    last_err: str | BaseException = "unknown error"
+    for attempt in range(8):
+        try:
+            result = sandbox.run_command(
+                RunCommandOpts(cmd="bash", args=["-c", mkdir_script])
+            )
+            if result.exit_code in (0, None):
+                return
+            last_err = result.output or f"exit {result.exit_code}"
+        except Exception as exc:  # noqa: BLE001  # transient agent / API errors
+            last_err = exc
+            logger.debug(
+                "ensure_workdir attempt %s failed for %s: %s",
+                attempt,
+                workdir,
+                exc,
+                exc_info=True,
+            )
         try:
             sandbox.mkdir(workdir)
         except Exception:  # noqa: BLE001  # API may raise on exists / not supported
             logger.debug("Lightning mkdir API failed for %s", workdir, exc_info=True)
-        result = sandbox.run_command(
-            RunCommandOpts(cmd="bash", args=["-c", mkdir_script])
-        )
-        if result.exit_code not in (0, None):
-            msg = f"Failed to create workdir {workdir}: {result.output}"
-            raise RuntimeError(msg)
+        time.sleep(min(0.5 * (2**attempt), 4.0))
+
+    msg = f"Failed to create workdir {workdir}: {last_err}"
+    raise RuntimeError(msg)
 
 
 def resume_if_needed(sandbox: SandboxInstance) -> SandboxInstance:

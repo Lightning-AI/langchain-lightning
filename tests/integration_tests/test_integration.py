@@ -233,9 +233,8 @@ class TestLightningPauseResume:
             )
             assert status in {"paused", "stopped", "idle"}
 
-            backend2 = wait_until_reachable(sandbox_id)
-            ensure_workdir(backend2.sandbox, "/workspace")
-            backend2 = LightningSandbox(sandbox=backend2.sandbox, workdir="/workspace")
+            # Wait until agent is reachable under /workspace (snapshot restored).
+            backend2 = wait_until_reachable(sandbox_id, workdir="/workspace")
             after = backend2.execute(f"cat {marker_path}", timeout=60)
             assert after.exit_code == 0, after.output
             assert marker in after.output

@@ -101,18 +101,30 @@ def wait_until_status(
 def wait_until_reachable(
     sandbox_id: str,
     *,
+    workdir: str = "/",
     timeout_s: float = 180,
     poll_s: float = 2,
 ) -> LightningSandbox:
-    """Resume if needed and poll until a simple shell command succeeds."""
+    """Resume if needed and poll until shell works (optionally under ``workdir``)."""
     client = sandbox_client()
     deadline = time.monotonic() + timeout_s
     last_err = ""
     while time.monotonic() < deadline:
         try:
             resumed = resume_if_needed(client.get(sandbox_id))
-            backend = LightningSandbox(sandbox=resumed, workdir="/")
-            probe = backend.execute("echo resume-ready", timeout=30)
+            # Always probe with cwd=/ first so a missing workdir cannot fail the probe.
+            root = LightningSandbox(sandbox=resumed, workdir="/")
+            if workdir not in {"", "/"}:
+                mkdir = root.execute(
+                    f"mkdir -p -- {workdir} && test -d {workdir}",
+                    timeout=30,
+                )
+                if mkdir.exit_code != 0:
+                    last_err = f"mkdir exit={mkdir.exit_code} out={mkdir.output!r}"
+                    time.sleep(poll_s)
+                    continue
+            backend = LightningSandbox(sandbox=resumed, workdir=workdir or "/")
+            probe = backend.execute("echo resume-ready && pwd", timeout=30)
             if probe.exit_code == 0 and "resume-ready" in probe.output:
                 return backend
             last_err = f"exit={probe.exit_code} out={probe.output!r}"
