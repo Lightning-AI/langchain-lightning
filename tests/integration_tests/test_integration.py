@@ -8,6 +8,7 @@ Requires ``LIGHTNING_API_KEY`` (or ``LIGHTNING_SANDBOX_API_KEY``). Run with:
 from __future__ import annotations
 
 import base64
+import shlex
 import uuid
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,8 @@ from tests.integration_tests.helpers import (
     safe_delete,
     safe_delete_id,
     sandbox_client,
-    wait_until_reachable,
+    wait_for_snapshot_ready,
+    wait_until_command,
     wait_until_status,
 )
 
@@ -225,6 +227,7 @@ class TestLightningPauseResume:
 
             auto_snapshot = instance.stop()
             assert isinstance(auto_snapshot, str)
+            wait_for_snapshot_ready(client, auto_snapshot)
 
             status = wait_until_status(
                 client,
@@ -233,9 +236,15 @@ class TestLightningPauseResume:
             )
             assert status in {"paused", "stopped", "idle"}
 
-            # Wait until agent is reachable under /workspace (snapshot restored).
-            backend2 = wait_until_reachable(sandbox_id, workdir="/workspace")
-            after = backend2.execute(f"cat {marker_path}", timeout=60)
+            # Post-resume the agent is often unreachable for a few seconds; keep
+            # re-fetching until cat succeeds twice on the same backend handle.
+            _backend2, after = wait_until_command(
+                sandbox_id,
+                f"cat {shlex.quote(marker_path)}",
+                workdir="/workspace",
+                contains=marker,
+                timeout_s=300,
+            )
             assert after.exit_code == 0, after.output
             assert marker in after.output
         finally:
