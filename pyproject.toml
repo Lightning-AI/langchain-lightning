@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["setuptools>=80", "setuptools-scm>=10.1"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "langchain-lightning"
@@ -18,7 +18,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-version = "0.0.2"
+dynamic = ["version"]
 requires-python = ">=3.11,<4.0"
 dependencies = [
     "deepagents>=0.6.0,<0.7.0",
@@ -28,8 +28,9 @@ dependencies = [
 [project.entry-points."deepagents_code.sandbox_providers"]
 lightning = "langchain_lightning.provider:LightningProvider"
 
-[tool.hatch.build.targets.wheel]
-packages = ["langchain_lightning"]
+[tool.setuptools_scm]
+version_file = "langchain_lightning/_version.py"
+write_to_source = true
 
 [project.urls]
 Homepage = "https://github.com/lightning-ai/langchain-lightning"

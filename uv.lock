@@ -1149,7 +1149,6 @@ wheels = [
 
 [[package]]
 name = "langchain-lightning"
-version = "0.0.2"
 source = { editable = "." }
 dependencies = [
     { name = "deepagents" },
