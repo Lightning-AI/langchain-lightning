@@ -266,8 +266,8 @@ class LightningSandbox(BaseSandbox):
 
         exit_code = cmd.exit_code if cmd.exit_code is not None else 0
         output = cmd.output or ""
-        # GNU timeout: 124 on kill; 137 when using --signal=KILL.
-        timed_out = {124, 137}
+        # GNU timeout: 124 (default), 137 (--signal=KILL). Some runtimes surface -1.
+        timed_out = {124, 137, -1}
         if effective_timeout and effective_timeout > 0 and exit_code in timed_out:
             return ExecuteResponse(
                 output=output or f"Command timed out after {effective_timeout} seconds",

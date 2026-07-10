@@ -205,8 +205,11 @@ def test_execute_rejects_negative_timeout() -> None:
         FakeSandbox().as_backend().execute("echo hi", timeout=-1)
 
 
-def test_execute_timeout_maps_gnu_timeout_exit() -> None:
-    sandbox = FakeSandbox(handler=lambda _cmd: FakeCommand(output="", exit_code=124))
+@pytest.mark.parametrize("raw_exit", [124, 137, -1])
+def test_execute_timeout_maps_gnu_timeout_exit(raw_exit: int) -> None:
+    sandbox = FakeSandbox(
+        handler=lambda _cmd: FakeCommand(output="", exit_code=raw_exit)
+    )
 
     result = sandbox.as_backend().execute("sleep 10", timeout=TEST_TIMEOUT)
 

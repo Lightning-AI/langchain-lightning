@@ -117,8 +117,14 @@ make test
 make lint
 ```
 
-Integration tests require `LIGHTNING_API_KEY`:
+Integration tests require `LIGHTNING_API_KEY` and hit the real Lightning API
+(create / shell / files / pause-resume):
 
 ```bash
-LIGHTNING_API_KEY=... make integration_tests
+export LIGHTNING_API_KEY=...
+make integration_tests
 ```
+
+CI runs unit tests on every PR and live integration tests when the
+`LIGHTNING_API_KEY` repository secret is available (same-repo PRs, pushes to
+`main`, nightly schedule, and manual `workflow_dispatch`).
