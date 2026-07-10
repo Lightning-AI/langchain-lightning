@@ -13,6 +13,8 @@ from langchain_lightning.sandbox import (
     _PROBE_OK,
     DEFAULT_WORKDIR,
     TIMEOUT_EXIT_CODE,
+    ensure_workdir,
+    resume_if_needed,
 )
 
 if TYPE_CHECKING:
@@ -72,6 +74,16 @@ class FakeSandbox:
         if self.start_exc is not None:
             raise self.start_exc
         command = opts.args[-1] if opts.args else opts.cmd
+        # LightningSandbox may wrap with ``timeout ... bash -c '...'``.
+        if "timeout --signal=KILL" in command and " bash -c " in command:
+            # last single-quoted payload
+            start = command.rfind(" bash -c ")
+            payload = command[start + len(" bash -c ") :].strip()
+            quoted = (payload.startswith("'") and payload.endswith("'")) or (
+                payload.startswith('"') and payload.endswith('"')
+            )
+            if quoted:
+                command = payload[1:-1]
         self.commands.append(command)
         if self.handler is not None:
             return self.handler(command)
@@ -102,6 +114,51 @@ class FakeSandbox:
 
 def test_id_returns_sandbox_id() -> None:
     assert FakeSandbox().as_backend().id == "sbx-test"
+
+
+def test_get_work_dir_returns_configured_workdir() -> None:
+    assert FakeSandbox().as_backend(workdir="/workspace").get_work_dir() == "/workspace"
+
+
+def test_ensure_workdir_uses_shell_mkdir() -> None:
+    sandbox = MagicMock()
+    sandbox.run_command.return_value = FakeCommand(output="", exit_code=0)
+
+    ensure_workdir(sandbox, "/workspace")
+
+    sandbox.run_command.assert_called_once()
+    opts = sandbox.run_command.call_args.args[0]
+    assert opts.cmd == "bash"
+    assert "mkdir -p" in opts.args[-1]
+    sandbox.mkdir.assert_not_called()
+
+
+def test_ensure_workdir_falls_back_to_files_api() -> None:
+    sandbox = MagicMock()
+    sandbox.run_command.side_effect = [
+        FakeCommand(output="fail", exit_code=1),
+        FakeCommand(output="", exit_code=0),
+    ]
+
+    ensure_workdir(sandbox, "/workspace")
+
+    sandbox.mkdir.assert_called_once_with("/workspace")
+    assert sandbox.run_command.call_count == 2  # noqa: PLR2004
+
+
+def test_resume_if_needed_resumes_paused() -> None:
+    paused = MagicMock(status="paused", persistent=True, sandbox_id="sbx-1")
+    running = MagicMock(status="running", sandbox_id="sbx-1")
+    paused.resume.return_value = running
+
+    assert resume_if_needed(paused) is running
+    paused.resume.assert_called_once_with()
+
+
+def test_resume_if_needed_skips_running() -> None:
+    running = MagicMock(status="running", sandbox_id="sbx-1")
+    assert resume_if_needed(running) is running
+    running.resume.assert_not_called()
 
 
 def test_init_rejects_negative_timeout() -> None:
@@ -136,8 +193,11 @@ def test_execute_threads_cwd_into_run_command() -> None:
 
     assert captured["cwd"] == "/workspace"
     assert captured["cmd"] == "bash"
-    assert captured["args"] == ["-c", "ls"]
-    assert captured["detached"] is True
+    assert captured["args"][0] == "-c"
+    # Positive default timeout wraps with GNU timeout.
+    assert "timeout --signal=KILL" in captured["args"][1]
+    assert "ls" in captured["args"][1]
+    assert captured["detached"] is not True
 
 
 def test_execute_rejects_negative_timeout() -> None:
@@ -145,15 +205,16 @@ def test_execute_rejects_negative_timeout() -> None:
         FakeSandbox().as_backend().execute("echo hi", timeout=-1)
 
 
-def test_execute_timeout_kills_command() -> None:
-    killed = FakeCommand(wait_exc=TimeoutError("timed out"))
-    sandbox = FakeSandbox(handler=lambda _cmd: killed)
+@pytest.mark.parametrize("raw_exit", [124, 137, -1])
+def test_execute_timeout_maps_gnu_timeout_exit(raw_exit: int) -> None:
+    sandbox = FakeSandbox(
+        handler=lambda _cmd: FakeCommand(output="", exit_code=raw_exit)
+    )
 
     result = sandbox.as_backend().execute("sleep 10", timeout=TEST_TIMEOUT)
 
     assert result.exit_code == TIMEOUT_EXIT_CODE
-    assert result.output == f"Command timed out after {TEST_TIMEOUT} seconds"
-    killed.kill.assert_called_once_with()
+    assert f"Command timed out after {TEST_TIMEOUT} seconds" in result.output
 
 
 def test_execute_handles_start_error() -> None:
@@ -206,7 +267,7 @@ def test_download_rejects_relative_path() -> None:
 
 def test_download_missing_file() -> None:
     def handler(command: str) -> FakeCommand:
-        if command.startswith("if [ -d"):
+        if "if [ -d" in command:
             return FakeCommand(output="__DEEPAGENTS_MISSING__", exit_code=0)
         return FakeCommand(output="", exit_code=0)
 
@@ -220,7 +281,7 @@ def test_download_missing_file() -> None:
 
 def test_download_directory() -> None:
     def handler(command: str) -> FakeCommand:
-        if command.startswith("if [ -d"):
+        if "if [ -d" in command:
             return FakeCommand(output="__DEEPAGENTS_DIR__", exit_code=0)
         return FakeCommand(output="", exit_code=0)
 
@@ -234,7 +295,7 @@ def test_download_directory() -> None:
 
 def test_download_reads_and_decodes_base64() -> None:
     def handler(command: str) -> FakeCommand:
-        if command.startswith("if [ -d"):
+        if "if [ -d" in command:
             return FakeCommand(output=_PROBE_OK, exit_code=0)
         return FakeCommand(output="", exit_code=0)
 
@@ -251,7 +312,7 @@ def test_download_reads_and_decodes_base64() -> None:
 
 def test_download_encode_failure_is_mapped() -> None:
     def handler(command: str) -> FakeCommand:
-        if command.startswith("if [ -d"):
+        if "if [ -d" in command:
             return FakeCommand(output=_PROBE_OK, exit_code=0)
         if command.startswith("base64 "):
             return FakeCommand(output="base64: No such file or directory", exit_code=1)

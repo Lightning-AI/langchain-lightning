@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Nightly live smoke so runtime/API regressions surface even without PRs.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -72,3 +76,42 @@ jobs:
 
       - name: Build distributions
         run: uv build --no-sources
+
+  integration:
+    name: integration (live Lightning)
+    runs-on: ubuntu-latest
+    # Secrets are not available to workflows triggered from forked PRs.
+    if: >
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 45
+    needs: [test, lint]
+
+    env:
+      LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
+      LIGHTNING_SANDBOX_RUNTIME: python313
+      LIGHTNING_SANDBOX_INSTANCE_TYPE: cpu-1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require LIGHTNING_API_KEY secret
+        run: |
+          if [ -z "${LIGHTNING_API_KEY}" ]; then
+            echo "::error::LIGHTNING_API_KEY repository secret is not set"
+            exit 1
+          fi
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install dependencies
+        run: uv sync --group test
+
+      - name: Run live integration tests
+        run: make integration_tests

@@ -4,7 +4,7 @@
 [![PyPI - License](https://img.shields.io/pypi/l/langchain-lightning)](https://opensource.org/licenses/MIT)
 [![PyPI - Downloads](https://img.shields.io/pepy/dt/langchain-lightning)](https://pypistats.org/packages/langchain-lightning)
 
-[Lightning AI](lightning.ai) sandbox integration for [Deep Agents](https://github.com/langchain-ai/deepagents).
+[Lightning AI](https://lightning.ai) sandbox integration for [Deep Agents](https://github.com/langchain-ai/deepagents).
 
 ## Quick Install
 
@@ -16,16 +16,33 @@ pip install langchain-lightning
 
 ```python
 from lightning_sdk.sandbox import Sandbox
-from langchain_lightning import LightningSandbox
+from langchain_lightning import LightningSandbox, ensure_workdir
 
-sandbox = Sandbox.create(instance_type="cpu-1", runtime="python313")
+# python313 ships python3, which Deep Agents file tools require.
+sandbox = Sandbox.create(
+    instance_type="cpu-1",
+    runtime="python313",
+    persistent=True,  # optional: stop/resume by id across runs
+)
+ensure_workdir(sandbox, "/root")
 backend = LightningSandbox(sandbox=sandbox)
 
 try:
-    result = backend.execute("echo hello")
+    result = backend.execute("python3 --version && echo hello")
     print(result.output)
 finally:
     sandbox.delete()
+```
+
+Reconnect to a durable sandbox (auto-resumes when paused):
+
+```python
+from lightning_sdk.sandbox import Sandbox
+from langchain_lightning import LightningSandbox, ensure_workdir, resume_if_needed
+
+sandbox = resume_if_needed(Sandbox().get("sbx_..."))
+ensure_workdir(sandbox, "/root")
+backend = LightningSandbox(sandbox=sandbox)
 ```
 
 The backend also works with async Deep Agents via the inherited `aexecute`,
@@ -43,9 +60,27 @@ export LIGHTNING_API_KEY=...
 dcode --sandbox lightning
 ```
 
+The provider defaults:
+
+| Setting | Default |
+|---|---|
+| runtime | `python313` (has `python3`) |
+| instance type | `cpu-1` |
+| sandbox lifetime | 30 minutes |
+| workdir | `/root` |
+| persistent | `false` |
+
+Optional env vars: `LIGHTNING_SANDBOX_RUNTIME`, `LIGHTNING_SANDBOX_IMAGE`,
+`LIGHTNING_SANDBOX_INSTANCE_TYPE`, `LIGHTNING_SANDBOX_TIMEOUT` (seconds),
+`LIGHTNING_SANDBOX_PERSISTENT`, `LIGHTNING_SANDBOX_NETWORK_POLICY`,
+`LIGHTNING_CLOUD_URL`.
+
+When reconnecting by sandbox id, the provider **resumes** paused/stopped
+persistent sandboxes and ensures the workdir exists.
+
 ## What is this?
 
-`langchain-lightning` adapts an existing [Lightning AI](lightning.ai) sandbox to the Deep Agents
+`langchain-lightning` adapts an existing [Lightning AI](https://lightning.ai) sandbox to the Deep Agents
 sandbox protocol. It implements the `execute`, `upload_files`, and
 `download_files` primitives over the `lightning_sdk.sandbox` SDK; Deep Agents
 derives the rest of the filesystem operations (`ls`, `read`, `write`, `edit`,
@@ -66,7 +101,8 @@ point. The provider creates, reconnects to, and deletes Lightning sandboxes for
 > [!NOTE]
 > Deep Agents runs its file operations with `python3` inside the sandbox, so
 > create sandboxes with a runtime that ships a Python interpreter (e.g.
-> `runtime="python313"`).
+> `runtime="python313"`, the default for the provider). The bare default CPU
+> image does **not** include Python.
 
 ## Contributing
 
@@ -81,8 +117,14 @@ make test
 make lint
 ```
 
-Integration tests require `LIGHTNING_API_KEY`:
+Integration tests require `LIGHTNING_API_KEY` and hit the real Lightning API
+(create / shell / files / pause-resume):
 
 ```bash
-LIGHTNING_API_KEY=... make integration_tests
+export LIGHTNING_API_KEY=...
+make integration_tests
 ```
+
+CI runs unit tests on every PR and live integration tests when the
+`LIGHTNING_API_KEY` repository secret is available (same-repo PRs, pushes to
+`main`, nightly schedule, and manual `workflow_dispatch`).
