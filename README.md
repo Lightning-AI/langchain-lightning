@@ -4,7 +4,7 @@
 [![PyPI - License](https://img.shields.io/pypi/l/langchain-lightning)](https://opensource.org/licenses/MIT)
 [![PyPI - Downloads](https://img.shields.io/pepy/dt/langchain-lightning)](https://pypistats.org/packages/langchain-lightning)
 
-Lightning AI sandbox integration for [Deep Agents](https://github.com/langchain-ai/deepagents).
+[Lightning AI](lightning.ai) sandbox integration for [Deep Agents](https://github.com/langchain-ai/deepagents).
 
 ## Quick Install
 
@@ -45,7 +45,7 @@ dcode --sandbox lightning
 
 ## What is this?
 
-`langchain-lightning` adapts an existing Lightning AI sandbox to the Deep Agents
+`langchain-lightning` adapts an existing [Lightning AI](lightning.ai) sandbox to the Deep Agents
 sandbox protocol. It implements the `execute`, `upload_files`, and
 `download_files` primitives over the `lightning_sdk.sandbox` SDK; Deep Agents
 derives the rest of the filesystem operations (`ls`, `read`, `write`, `edit`,
@@ -71,7 +71,7 @@ point. The provider creates, reconnects to, and deletes Lightning sandboxes for
 ## Contributing
 
 Contributions are welcome. Keep the adapter focused on implementing the Deep
-Agents sandbox backend protocol over the official Lightning SDK.
+Agents sandbox backend protocol over the official [Lightning SDK](https://github.com/Lightning-AI/sdk).
 
 ## Development
 
