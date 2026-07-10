@@ -44,7 +44,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_WORKDIR = "/root"
-"""Default working directory for command execution inside a Lightning sandbox."""
+"""Default working directory for command execution inside a Lightning sandbox.
+
+The curated ``python313`` runtime uses ``/root`` as the writable home. Callers
+that prefer another path (e.g. ``/workspace``) can pass ``workdir=`` and
+:func:`~langchain_lightning.provider.ensure_workdir` will create it.
+"""
 
 DEFAULT_TIMEOUT = 30 * 60
 """Default per-command timeout in seconds when `execute()` gets no explicit timeout."""
@@ -56,6 +61,9 @@ _PROBE_IS_DIR = "__DEEPAGENTS_DIR__"
 _PROBE_MISSING = "__DEEPAGENTS_MISSING__"
 _PROBE_NO_READ = "__DEEPAGENTS_NOREAD__"
 _PROBE_OK = "__DEEPAGENTS_OK__"
+
+_RESUME_STATUSES = frozenset({"paused", "stopped", "idle"})
+_RUNNING_STATUSES = frozenset({"running", "ready"})
 
 
 def _classify_fs_error(output: str) -> FileOperationError | str:
@@ -81,6 +89,68 @@ def _classify_fs_error(output: str) -> FileOperationError | str:
     if "no such file" in lowered or "not found" in lowered:
         return FILE_NOT_FOUND
     return message or FILE_NOT_FOUND
+
+
+def ensure_workdir(sandbox: SandboxInstance, workdir: str) -> None:
+    """Create ``workdir`` inside the sandbox if it does not already exist.
+
+    Prefer the Lightning files API ``mkdir``; fall back to ``mkdir -p`` via the
+    shell when the API is unavailable or the path already exists as a file of
+    another type.
+
+    Args:
+        sandbox: Live Lightning sandbox instance.
+        workdir: Absolute directory path to ensure.
+
+    Raises:
+        ValueError: If ``workdir`` is not absolute.
+        RuntimeError: If the directory cannot be created.
+    """
+    if not workdir.startswith("/"):
+        msg = f"workdir must be an absolute path, got {workdir!r}"
+        raise ValueError(msg)
+    try:
+        sandbox.mkdir(workdir)
+    except Exception:  # noqa: BLE001  # API may raise on exists / not supported
+        logger.debug(
+            "Lightning mkdir API failed for %s; falling back to shell",
+            workdir,
+            exc_info=True,
+        )
+        result = sandbox.run_command(
+            RunCommandOpts(
+                cmd="bash",
+                args=["-c", f"mkdir -p -- {shlex.quote(workdir)}"],
+            )
+        )
+        if result.exit_code not in (0, None):
+            msg = f"Failed to create workdir {workdir}: {result.output}"
+            raise RuntimeError(msg) from None
+
+
+def resume_if_needed(sandbox: SandboxInstance) -> SandboxInstance:
+    """Resume a stopped/paused persistent sandbox so it is ready for commands.
+
+    No-op when the sandbox is already running. Useful when reconnecting to a
+    durable sandbox by id across agent runs.
+
+    Args:
+        sandbox: Sandbox handle from ``Sandbox.get`` / ``Sandbox.create``.
+
+    Returns:
+        The same sandbox (possibly after ``resume()``) in a running state.
+    """
+    status = (sandbox.status or "").lower()
+    if status in _RUNNING_STATUSES:
+        return sandbox
+    if status in _RESUME_STATUSES or bool(getattr(sandbox, "persistent", False)):
+        logger.info(
+            "Resuming Lightning sandbox %s (status=%s)",
+            sandbox.sandbox_id,
+            status or "unknown",
+        )
+        return sandbox.resume()
+    return sandbox
 
 
 class LightningSandbox(BaseSandbox):
@@ -123,6 +193,19 @@ class LightningSandbox(BaseSandbox):
     def id(self) -> str:
         """Return the Lightning sandbox id."""
         return self._sandbox.sandbox_id
+
+    @property
+    def sandbox(self) -> SandboxInstance:
+        """Return the underlying Lightning sandbox instance."""
+        return self._sandbox
+
+    def get_work_dir(self) -> str:
+        """Return the configured working directory for shell commands.
+
+        Exposed for hosts (e.g. Open SWE) that resolve repo paths relative to
+        the sandbox workdir.
+        """
+        return self._workdir
 
     def execute(
         self,
@@ -198,7 +281,7 @@ class LightningSandbox(BaseSandbox):
 
         return ExecuteResponse(
             output=cmd.output or "",
-            exit_code=cmd.exit_code,
+            exit_code=cmd.exit_code if cmd.exit_code is not None else 0,
             truncated=False,
         )
 

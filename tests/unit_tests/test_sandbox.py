@@ -13,6 +13,8 @@ from langchain_lightning.sandbox import (
     _PROBE_OK,
     DEFAULT_WORKDIR,
     TIMEOUT_EXIT_CODE,
+    ensure_workdir,
+    resume_if_needed,
 )
 
 if TYPE_CHECKING:
@@ -102,6 +104,45 @@ class FakeSandbox:
 
 def test_id_returns_sandbox_id() -> None:
     assert FakeSandbox().as_backend().id == "sbx-test"
+
+
+def test_get_work_dir_returns_configured_workdir() -> None:
+    assert FakeSandbox().as_backend(workdir="/workspace").get_work_dir() == "/workspace"
+
+
+def test_ensure_workdir_uses_mkdir_api() -> None:
+    sandbox = MagicMock()
+    ensure_workdir(sandbox, "/workspace")
+    sandbox.mkdir.assert_called_once_with("/workspace")
+    sandbox.run_command.assert_not_called()
+
+
+def test_ensure_workdir_falls_back_to_shell() -> None:
+    sandbox = MagicMock()
+    sandbox.mkdir.side_effect = RuntimeError("exists")
+    sandbox.run_command.return_value = FakeCommand(output="", exit_code=0)
+
+    ensure_workdir(sandbox, "/workspace")
+
+    sandbox.run_command.assert_called_once()
+    opts = sandbox.run_command.call_args.args[0]
+    assert opts.cmd == "bash"
+    assert "mkdir -p" in opts.args[-1]
+
+
+def test_resume_if_needed_resumes_paused() -> None:
+    paused = MagicMock(status="paused", persistent=True, sandbox_id="sbx-1")
+    running = MagicMock(status="running", sandbox_id="sbx-1")
+    paused.resume.return_value = running
+
+    assert resume_if_needed(paused) is running
+    paused.resume.assert_called_once_with()
+
+
+def test_resume_if_needed_skips_running() -> None:
+    running = MagicMock(status="running", sandbox_id="sbx-1")
+    assert resume_if_needed(running) is running
+    running.resume.assert_not_called()
 
 
 def test_init_rejects_negative_timeout() -> None:

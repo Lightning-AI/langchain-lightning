@@ -18,6 +18,8 @@ from langchain_lightning.sandbox import (
     DEFAULT_TIMEOUT,
     DEFAULT_WORKDIR,
     LightningSandbox,
+    ensure_workdir,
+    resume_if_needed,
 )
 
 DEFAULT_SANDBOX_TIMEOUT = 30 * 60
@@ -33,7 +35,8 @@ DEFAULT_RUNTIME = "python313"
 """Default runtime for new sandboxes.
 
 Deep Agents' file operations (`ls`/`read`/`glob`/`edit`) run `python3` inside the
-sandbox, so the default runtime must ship a Python interpreter.
+sandbox, so the default runtime must ship a Python interpreter. Prefer this over
+the bare CPU image (node24) or installing Python via apt after boot.
 """
 
 _MILLIS_PER_SECOND = 1000
@@ -78,6 +81,25 @@ def _resolve_int(
     return resolved
 
 
+def _resolve_bool(
+    value: bool | str | None,  # noqa: FBT001  # None | bool | env string triad
+    *,
+    name: str,
+    default: bool,
+) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    msg = f"{name} must be a boolean, got {value!r}"
+    raise ValueError(msg)
+
+
 def _raise_unsupported_kwargs(kwargs: dict[str, object]) -> NoReturn:
     names = ", ".join(sorted(kwargs))
     msg = f"Received unsupported arguments: {names}"
@@ -120,6 +142,9 @@ class LightningProvider(SandboxProvider):
         snapshot: str | None = None,
         instance_type: str | None = None,
         runtime: str | None = None,
+        image: str | None = None,
+        persistent: bool | str | None = None,
+        network_policy: str | None = None,
         workdir: str = DEFAULT_WORKDIR,
         command_timeout: int | str | None = None,
         **kwargs: object,
@@ -128,11 +153,21 @@ class LightningProvider(SandboxProvider):
 
         Args:
             sandbox_id: Existing Lightning sandbox ID, or `None` to create one.
+                When reconnecting, paused/stopped persistent sandboxes are
+                resumed automatically.
             timeout: Sandbox lifetime in seconds.
             snapshot: Snapshot ID to restore a new sandbox from.
             instance_type: Lightning instance type for new sandboxes.
             runtime: Runtime image for new sandboxes (must include `python3`).
-            workdir: Working directory used by command execution.
+                Defaults to ``python313``. Mutually exclusive with ``image``.
+            image: Custom OCI image for new sandboxes. Mutually exclusive with
+                ``runtime``.
+            persistent: When true, the sandbox can be stopped and later resumed
+                by id (survives across process restarts).
+            network_policy: Create-time egress policy (``allow-all``,
+                ``deny-all``, or a policy object supported by the SDK).
+            workdir: Working directory used by command execution. Created if
+                missing.
             command_timeout: Default command timeout for the backend.
             **kwargs: Unsupported provider options.
 
@@ -160,26 +195,81 @@ class LightningProvider(SandboxProvider):
                 sandbox = client.get(sandbox_id)
             except Exception as exc:  # SDK not-found taxonomy varies
                 raise SandboxNotFoundError(sandbox_id) from exc
+            sandbox = resume_if_needed(sandbox)
         else:
-            sandbox_timeout = self._resolve_sandbox_timeout(timeout)
-            resolved_instance_type = instance_type or _resolve_optional_env_var(
-                self._resolve_env_var, "LIGHTNING_SANDBOX_INSTANCE_TYPE"
-            )
-            resolved_runtime = runtime or _resolve_optional_env_var(
-                self._resolve_env_var, "LIGHTNING_SANDBOX_RUNTIME"
-            )
-            sandbox = client.create(
-                instance_type=resolved_instance_type or DEFAULT_INSTANCE_TYPE,
-                runtime=resolved_runtime or DEFAULT_RUNTIME,
-                snapshot_id=snapshot,
-                timeout=sandbox_timeout * _MILLIS_PER_SECOND,
+            sandbox = self._create_sandbox(
+                client,
+                timeout=timeout,
+                snapshot=snapshot,
+                instance_type=instance_type,
+                runtime=runtime,
+                image=image,
+                persistent=persistent,
+                network_policy=network_policy,
             )
 
+        ensure_workdir(sandbox, workdir)
         return LightningSandbox(
             sandbox=sandbox,
             workdir=workdir,
             timeout=default_command_timeout,
         )
+
+    def _create_sandbox(  # noqa: PLR0913
+        self,
+        client: Sandbox,
+        *,
+        timeout: int | str | None,
+        snapshot: str | None,
+        instance_type: str | None,
+        runtime: str | None,
+        image: str | None,
+        persistent: bool | str | None,
+        network_policy: str | None,
+    ) -> object:
+        sandbox_timeout = self._resolve_sandbox_timeout(timeout)
+        resolved_instance_type = instance_type or _resolve_optional_env_var(
+            self._resolve_env_var, "LIGHTNING_SANDBOX_INSTANCE_TYPE"
+        )
+        resolved_runtime = runtime or _resolve_optional_env_var(
+            self._resolve_env_var, "LIGHTNING_SANDBOX_RUNTIME"
+        )
+        resolved_image = image or _resolve_optional_env_var(
+            self._resolve_env_var, "LIGHTNING_SANDBOX_IMAGE"
+        )
+        if resolved_runtime and resolved_image:
+            msg = (
+                "Pass only one of 'runtime' and 'image' (they are mutually exclusive)."
+            )
+            raise ValueError(msg)
+
+        env_persistent = _resolve_optional_env_var(
+            self._resolve_env_var, "LIGHTNING_SANDBOX_PERSISTENT"
+        )
+        resolved_persistent = _resolve_bool(
+            persistent if persistent is not None else env_persistent,
+            name="persistent",
+            default=False,
+        )
+        resolved_network_policy = network_policy or _resolve_optional_env_var(
+            self._resolve_env_var, "LIGHTNING_SANDBOX_NETWORK_POLICY"
+        )
+
+        create_kwargs: dict[str, object] = {
+            "instance_type": resolved_instance_type or DEFAULT_INSTANCE_TYPE,
+            "timeout": sandbox_timeout * _MILLIS_PER_SECOND,
+            "snapshot_id": snapshot,
+            "persistent": resolved_persistent,
+        }
+        # Prefer an explicit/custom image; otherwise use the python-capable runtime.
+        if resolved_image:
+            create_kwargs["image"] = resolved_image
+        else:
+            create_kwargs["runtime"] = resolved_runtime or DEFAULT_RUNTIME
+        if resolved_network_policy is not None:
+            create_kwargs["network_policy"] = resolved_network_policy
+
+        return client.create(**create_kwargs)
 
     def delete(self, *, sandbox_id: str, **kwargs: object) -> None:
         """Delete a Lightning sandbox.
