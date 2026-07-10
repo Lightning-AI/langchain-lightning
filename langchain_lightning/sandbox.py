@@ -216,10 +216,10 @@ class LightningSandbox(BaseSandbox):
     ) -> ExecuteResponse:
         """Execute a shell command inside the sandbox.
 
-        Runs the command detached and waits for completion so the caller-supplied
-        `timeout` is honored (Lightning's synchronous command endpoint applies
-        its own server-side deadline). On timeout the command is killed and a
-        `124` exit code is returned.
+        When a positive timeout is set, the command is wrapped with GNU
+        ``timeout`` and run synchronously so per-command deadlines are
+        enforced without detach/poll races. On timeout a ``124`` exit code is
+        returned. Pass ``timeout=0`` to wait indefinitely with no wrapper.
 
         Args:
             command: Shell command string to execute.
